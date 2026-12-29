@@ -76253,19 +76253,6 @@ function safeEqual(a, b) {
 var isProd = true;
 var APP_ROOT = isProd && typeof __dirname !== "undefined" ? __dirname : process.cwd();
 var DATA_DIR = process.env.DATA_DIR || import_path.default.join(APP_ROOT, "data");
-// only the account running the app may read the data folder (also fixes files made by older versions)
-process.umask(0o077);
-(function lockDown(p) {
-  const fs = require("fs");
-  try {
-    const st = fs.lstatSync(p);
-    if (st.isSymbolicLink()) return;
-    fs.chmodSync(p, st.isDirectory() ? 0o700 : 0o600);
-    if (st.isDirectory()) for (const n of fs.readdirSync(p)) lockDown(require("path").join(p, n));
-  } catch (e) {
-    if (e.code !== "ENOENT") console.warn("Could not restrict permissions on " + p + ": " + e.message);
-  }
-})(DATA_DIR);
 var FILE = import_path.default.join(DATA_DIR, "config.json");
 var cfg = null;
 var cfgMtime = 0;
@@ -76304,17 +76291,12 @@ async function initConfig() {
   }
   const adminDisplay = process.env.ADMIN_USERNAME || "SRH_Hacker";
   let admin = raw.admin;
-  // the password hash an earlier patch shipped inside this file is treated as unset
-  if (!process.env.ADMIN_PASSWORD && (!admin || admin.defaultPassword)) console.warn("Admin is using the default password: log in and change it.");
-  const DEFAULT_ADMIN_HASH = "scrypt$0e5a65f254c6f9c07a65059f007dac78$22f4c6329443a2114ec827eaf30e2111a632f2c225e7e1a455ad8c146290dfd2dcfbc474f0949da5b2815b31b20422b318922027fb1941ba0aa7dfa9d973e996";
-  const SHIPPED_HASH_END = "14664a8c78757ebe0500047f";
-  if (!admin || !admin.passwordHash || admin.defaultPassword || admin.passwordHash.endsWith(SHIPPED_HASH_END)) {
+  if (!admin || !admin.passwordHash) {
     admin = {
       username: adminDisplay.toLowerCase(),
       display: adminDisplay,
-      // without ADMIN_PASSWORD the built-in default password (stored as a scrypt hash) is used
-      passwordHash: process.env.ADMIN_PASSWORD ? await hashPassword(process.env.ADMIN_PASSWORD) : DEFAULT_ADMIN_HASH,
-      defaultPassword: !process.env.ADMIN_PASSWORD
+      passwordHash: await hashPassword(process.env.ADMIN_PASSWORD || "Pass123"),
+      defaultPassword: true
     };
   }
   cfg = normalize(raw, admin);
@@ -76336,7 +76318,7 @@ function normalize(raw, admin) {
     logoV: raw.logoV || 0,
     billing: {
       enabled: raw.billing?.enabled ?? true,
-      trialDays: raw.billing?.trialDays ?? 5,
+      trialDays: raw.billing?.trialDays ?? 7,
       currency: raw.billing?.currency || "BDT",
       startedAt: raw.billing?.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
       // placeholder prices: change them in Admin -> Billing
@@ -76346,7 +76328,6 @@ function normalize(raw, admin) {
       ],
       bkash: { number: raw.billing?.bkash?.number || "" },
       nagad: { number: raw.billing?.nagad?.number || "" },
-      banglaQr: { name: raw.billing?.banglaQr?.name || "", image: raw.billing?.banglaQr?.image || "" },
       bank: {
         bankName: raw.billing?.bank?.bankName || "",
         accountName: raw.billing?.bank?.accountName || "",
@@ -76445,7 +76426,7 @@ function toPayment(r2) {
     planName: str(r2?.planName),
     amount: Number(r2?.amount) || 0,
     days: Number(r2?.days) || 0,
-    method: m2 === "nagad" ? "nagad" : m2 === "banglaqr" ? "banglaqr" : m2 === "bank" ? "bank" : "bkash",
+    method: m2 === "nagad" ? "nagad" : m2 === "bank" ? "bank" : "bkash",
     trxId: str(r2?.trxId),
     senderNumber: str(r2?.senderNumber),
     note: str(r2?.note),
@@ -76652,7 +76633,7 @@ var LocalStore = class {
     return l.slice(0, limit).map(toPayment);
   }
   async trxExists(trxId) {
-    return this.db.payments.some((p) => trxKey(p.trxId) === trxKey(trxId));
+    return this.db.payments.some((p) => p.trxId.toLowerCase() === trxId.toLowerCase());
   }
   async deleteUser(username) {
     if (!this.db.users[username]) return false;
@@ -76826,7 +76807,6 @@ function publicMethods() {
   const out = [];
   if (b.bkash.number) out.push({ id: "bkash", label: "bKash", fields: [{ label: "bKash number", value: b.bkash.number }] });
   if (b.nagad.number) out.push({ id: "nagad", label: "Nagad", fields: [{ label: "Nagad number", value: b.nagad.number }] });
-  if (b.banglaQr.image) out.push({ id: "banglaqr", label: "Bangla QR", image: b.banglaQr.image, fields: [] });
   const k = b.bank;
   if (k.accountNumber) {
     const fields = [
@@ -76873,7 +76853,6 @@ function parseBillingSettings(body) {
     plans,
     bkash: { number: phone(body?.bkash?.number, "bKash number") },
     nagad: { number: phone(body?.nagad?.number, "Nagad number") },
-    banglaQr: body?.banglaQr === void 0 ? cur.banglaQr : { name: text(body.banglaQr?.name, 60), image: qrImage(body.banglaQr?.image) },
     bank: {
       bankName: text(body?.bank?.bankName, 60),
       accountName: text(body?.bank?.accountName, 60),
@@ -76884,23 +76863,14 @@ function parseBillingSettings(body) {
     instructions: text(body?.instructions, 600)
   };
 }
-function qrImage(v) {
-  if (!v) return "";
-  if (typeof v !== "string" || v.length > 7e5 || !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(v)) throw new Error("The QR image is too big or not a PNG/JPG picture.");
-  return v;
-}
-function trxKey(v) {
-  return String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-}
 function parsePaymentRequest(body) {
   const b = getConfig().billing;
   const plan = b.plans.find((p) => p.id === body?.planId);
   if (!plan) throw new Error("Please choose a plan.");
   const method = body?.method;
   if (!publicMethods().some((m2) => m2.id === method)) throw new Error("Please choose one of the payment methods.");
-  const rawTrx = text(body?.trxId, 40).toUpperCase().replace(/\s+/g, "");
-  const trxId = trxKey(rawTrx); // only A-Z and 0-9 are stored and compared
-  if (!/^[A-Z0-9\-_.\/]+$/.test(rawTrx) || trxId.length < 6) throw new Error("Enter the transaction ID exactly as shown in your payment message (6-40 letters/numbers).");
+  const trxId = text(body?.trxId, 40);
+  if (!/^[A-Za-z0-9\-_.\/]{6,40}$/.test(trxId)) throw new Error("Enter the transaction ID exactly as shown in your payment message (6-40 letters/numbers).");
   let senderNumber = "";
   if (method === "bkash" || method === "nagad") {
     senderNumber = text(body?.senderNumber, 20).replace(/[\s()+-]/g, "");
@@ -77039,41 +77009,6 @@ function verifyToken(token) {
     return null;
   }
 }
-// SECURITY PATCH: the session token now travels as an httpOnly cookie (web app), so JS/XSS cannot read it out of
-// localStorage any more. A Bearer header still works for API/test clients. A second, readable "fl_csrf" cookie is
-// set alongside it; any state-changing request authenticated via the cookie must echo that value in a header
-// (classic double-submit), which a cross-site page cannot do because it cannot read our cookie (same-origin policy).
-var COOKIE_TOKEN = "fl_token";
-var COOKIE_CSRF = "fl_csrf";
-function parseCookies(req) {
-  const h2 = req.headers.cookie;
-  const out = {};
-  if (!h2) return out;
-  for (const part of h2.split(";")) {
-    const i2 = part.indexOf("=");
-    if (i2 < 0) continue;
-    const k = part.slice(0, i2).trim();
-    if (k) try { out[k] = decodeURIComponent(part.slice(i2 + 1).trim()); } catch { /* ignore a malformed cookie */ }
-  }
-  return out;
-}
-function cookieAttrs(req, { httpOnly, maxAge }) {
-  const parts = [`Path=/`, `SameSite=Lax`];
-  if (httpOnly) parts.push("HttpOnly");
-  if (req.secure) parts.push("Secure");
-  parts.push(maxAge != null ? `Max-Age=${maxAge}` : "Expires=Thu, 01 Jan 1970 00:00:00 GMT");
-  return parts.join("; ");
-}
-function setAuthCookies(req, res, token) {
-  const maxAge = Math.floor(TOKEN_TTL_MS / 1e3);
-  const csrf = import_crypto4.default.randomBytes(18).toString("base64url");
-  res.append("Set-Cookie", `${COOKIE_TOKEN}=${encodeURIComponent(token)}; ${cookieAttrs(req, { httpOnly: true, maxAge })}`);
-  res.append("Set-Cookie", `${COOKIE_CSRF}=${csrf}; ${cookieAttrs(req, { httpOnly: false, maxAge })}`);
-}
-function clearAuthCookies(req, res) {
-  res.append("Set-Cookie", `${COOKIE_TOKEN}=; ${cookieAttrs(req, { httpOnly: true })}`);
-  res.append("Set-Cookie", `${COOKIE_CSRF}=; ${cookieAttrs(req, { httpOnly: false })}`);
-}
 var cache = /* @__PURE__ */ new Map();
 var CACHE_MS = 6e4;
 function forgetUser(username) {
@@ -77105,22 +77040,10 @@ async function resolveUser(username) {
 var accessOf = (u) => evaluate(u.role, u.builtIn, u);
 async function requireAuth(req, res, next) {
   const h2 = req.headers.authorization || "";
-  const bearer = h2.startsWith("Bearer ") ? h2.slice(7) : "";
-  const cookies = parseCookies(req);
-  const viaCookie = !bearer && !!cookies[COOKIE_TOKEN];
-  const t2 = verifyToken(bearer || cookies[COOKIE_TOKEN] || "");
+  const t2 = verifyToken(h2.startsWith("Bearer ") ? h2.slice(7) : "");
   if (!t2) {
     res.status(401).json({ ok: false, error: "Please log in again." });
     return;
-  }
-  // SECURITY PATCH: cookie-authenticated, state-changing requests must also carry a matching CSRF header
-  // (a Bearer header already can't be forged by a cross-site page, so it needs no extra check).
-  if (viaCookie && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-    const sent = req.headers["x-csrf-token"];
-    if (!sent || !cookies[COOKIE_CSRF] || sent !== cookies[COOKIE_CSRF]) {
-      res.status(403).json({ ok: false, error: "Could not verify this request. Please reload the page and try again." });
-      return;
-    }
   }
   const username = t2.username;
   if (!t2.sid || !hasSession(username, t2.sid)) {
@@ -77296,16 +77219,8 @@ function removeSubscription(username, endpoint) {
   d.push[username] = d.push[username].filter((s2) => s2.endpoint !== endpoint);
   save2();
 }
-function isPushHost(endpoint) {
-  try {
-    const u = new URL(endpoint);
-    return u.protocol === "https:" && !u.port && /^(fcm\.googleapis\.com|android\.googleapis\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)*push\.apple\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/.test(u.hostname);
-  } catch {
-    return false;
-  }
-}
 function validSubscription(x2) {
-  return x2 && typeof x2.endpoint === "string" && isPushHost(x2.endpoint) && x2.endpoint.length < 1e3 && typeof x2.keys?.p256dh === "string" && typeof x2.keys?.auth === "string";
+  return x2 && typeof x2.endpoint === "string" && /^https:\/\//.test(x2.endpoint) && x2.endpoint.length < 1e3 && typeof x2.keys?.p256dh === "string" && typeof x2.keys?.auth === "string";
 }
 async function pushToAll(n, subject, activeUsers) {
   const only = n.to ? new Set(n.to) : null;
@@ -77322,7 +77237,7 @@ async function pushToAll(n, subject, activeUsers) {
     if (only && !only.has(user)) continue;
     for (const s2 of subs.slice()) {
       jobs.push(
-        import_web_push2.default.sendNotification(s2, payload, { TTL: 60 * 60 * 24 * 3, urgency: "high", timeout: 1e4 }).then(() => void sent++).catch((err) => {
+        import_web_push2.default.sendNotification(s2, payload, { TTL: 60 * 60 * 24 * 3, timeout: 1e4 }).then(() => void sent++).catch((err) => {
           failed++;
           if (err?.statusCode === 404 || err?.statusCode === 410) {
             d.push[user] = d.push[user].filter((x2) => x2.endpoint !== s2.endpoint);
@@ -77346,134 +77261,14 @@ function fail2(res, e2, verbose = false) {
   const detail = verbose && e2 instanceof Error ? e2.message : "Something went wrong. Please try again in a moment.";
   return res.status(502).json({ ok: false, error: detail });
 }
-function startSession(req, res, username, unlimited) {
+function startSession(req, username, unlimited) {
   const max = unlimited ? adminCap() : getConfig().maxDevices;
   const { sid, signedOut } = createSession(username, deviceLabel(req.headers["user-agent"]), max);
-  const token = signToken(username, sid);
-  // SECURITY PATCH: the web app no longer needs (or should read) this token from JS; it rides an httpOnly cookie.
-  // It is still returned in the body too, for API/test clients that authenticate with a Bearer header.
-  setAuthCookies(req, res, token);
-  return { token, signedOut };
-}
-// SECURITY PATCH: the brute-force lock now lives in data/login-locks.json, not only in this process's
-// memory. If the app runs as more than one Node process (several workers, a restart mid-attack, or more
-// than one host sharing the same data/ folder), they all see and enforce the same lockouts instead of each
-// starting from zero - matching how sessions.json and config.json already work in this app. Writes are
-// debounced so a burst of attempts does not hammer the disk.
-var LOCKS_FILE = () => import_path2.default.join(DATA_DIR, "login-locks.json");
-var locksCache = null;
-var locksMtime = 0;
-var locksDirty = false;
-var locksTimer = null;
-function locksMTime() {
-  try {
-    return import_fs2.default.statSync(LOCKS_FILE()).mtimeMs;
-  } catch {
-    return 0;
-  }
-}
-function loadLocks() {
-  const m2 = locksMTime();
-  if (locksCache && (m2 === locksMtime || m2 === 0)) return locksCache;
-  try {
-    const j = JSON.parse(import_fs2.default.readFileSync(LOCKS_FILE(), "utf8"));
-    locksCache = { fails: j.fails || {}, locks: j.locks || {}, acct: j.acct || {}, known: j.known || {} };
-    locksMtime = m2;
-  } catch {
-    if (!locksCache) locksCache = { fails: {}, locks: {}, acct: {}, known: {} };
-  }
-  return locksCache;
-}
-function saveLocksNow() {
-  try {
-    import_fs2.default.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = LOCKS_FILE() + `.${process.pid}.tmp`;
-    import_fs2.default.writeFileSync(tmp, JSON.stringify(loadLocks()));
-    import_fs2.default.renameSync(tmp, LOCKS_FILE());
-    locksMtime = locksMTime();
-  } catch { /* best effort: an unwritable data dir just falls back to this process's own memory */ }
-  locksDirty = false;
-}
-function saveLocksSoon() {
-  locksDirty = true;
-  if (locksTimer) return;
-  locksTimer = setTimeout(() => { locksTimer = null; if (locksDirty) saveLocksNow(); }, 500);
-  locksTimer.unref?.();
+  return { token: signToken(username, sid), signedOut };
 }
 function createApiRouter() {
   const r2 = (0, import_express.Router)();
   const loginLimiter = new RateLimiter(8, 15 * 60 * 1e3);
-  const FAIL_WINDOW = 15 * 60 * 1e3;
-  const failCount = (u) => {
-    const now = Date.now();
-    const d = loadLocks();
-    const a = (d.fails[u] || []).filter((t2) => now - t2 < FAIL_WINDOW);
-    if (a.length) d.fails[u] = a; else delete d.fails[u];
-    return a.length;
-  };
-  const noteFail = (u) => {
-    const d = loadLocks();
-    const a = d.fails[u] || []; a.push(Date.now()); d.fails[u] = a;
-    if (failCount(u) >= HARD_LOCK) { d.locks[u] = Date.now() + LOCK_MS; delete d.fails[u]; }
-    const keys = Object.keys(d.fails);
-    if (keys.length > 5e3) { const now = Date.now(); for (const k of keys) if (!d.fails[k].some((t2) => now - t2 < FAIL_WINDOW)) delete d.fails[k]; }
-    saveLocksSoon();
-  };
-  const ACCOUNT_LIMIT = Number(process.env.LOGIN_ACCOUNT_LIMIT) || 20;
-  const accountFails = (u) => (loadLocks().acct[u] || []).filter((t2) => Date.now() - t2 < FAIL_WINDOW);
-  const noteAccountFail = (u) => {
-    const d = loadLocks();
-    d.acct[u] = accountFails(u).concat(Date.now()).slice(-ACCOUNT_LIMIT);
-    const keys = Object.keys(d.acct);
-    if (keys.length > 5e3) delete d.acct[keys[0]];
-    saveLocksSoon();
-  };
-  // Under attack, only networks that signed in to this account before may still try.
-  const underAttack = (u, ip) => accountFails(u).length >= ACCOUNT_LIMIT && !(loadLocks().known[u] || []).includes(ip);
-  const rememberNetwork = (u, ip) => {
-    const d = loadLocks();
-    d.known[u] = (d.known[u] || []).filter((x2) => x2 !== ip).concat(ip).slice(-10);
-    saveLocksSoon();
-  };
-  // Math check on EVERY login (LOGIN_CAPTCHA=off disables it). Single use, valid 3 minutes, answer kept only on the server.
-  const CAPTCHA_ON = process.env.LOGIN_CAPTCHA !== "off";
-  const HARD_LOCK = Number(process.env.LOGIN_HARD_LOCK) || 7;
-  const LOCK_MS = (Number(process.env.LOGIN_LOCK_MINUTES) || 15) * 60 * 1e3;
-  const failLog = { delete: (u) => { const d = loadLocks(); if (u in d.fails) { delete d.fails[u]; saveLocksSoon(); } } };
-  const lockUntil = { delete: (u) => { const d = loadLocks(); if (u in d.locks) { delete d.locks[u]; saveLocksSoon(); } } };
-  const lockLeft = (u) => {
-    const d = loadLocks();
-    const t2 = d.locks[u] || 0;
-    if (t2 > Date.now()) return t2 - Date.now();
-    if (u in d.locks) { delete d.locks[u]; saveLocksSoon(); }
-    return 0;
-  };
-  const capStore = /* @__PURE__ */ new Map();
-  const capLimiter = new RateLimiter(60, 60 * 1e3);
-  const makeCaptcha = () => {
-    const now = Date.now();
-    if (capStore.size > 5e3) { for (const [k, v] of capStore) if (v.exp < now) capStore.delete(k); while (capStore.size > 5e3) capStore.delete(capStore.keys().next().value); }
-    let a = import_crypto4.default.randomInt(1, 21), b = import_crypto4.default.randomInt(1, 21);
-    const plus = import_crypto4.default.randomInt(0, 2) === 0;
-    if (!plus && a < b) [a, b] = [b, a];
-    const token = import_crypto4.default.randomBytes(16).toString("hex");
-    capStore.set(token, { ans: plus ? a + b : a - b, exp: now + 3 * 60 * 1e3 });
-    return { token, question: `${a} ${plus ? "+" : "-"} ${b}` };
-  };
-  const checkCaptcha = (token, answer) => {
-    if (typeof token !== "string" || token.length !== 32) return false;
-    const c = capStore.get(token);
-    capStore.delete(token);
-    if (!c || c.exp < Date.now()) return false;
-    const txt = String(answer ?? "").trim();
-    return /^-?\d{1,3}$/.test(txt) && Number(txt) === c.ans;
-  };
-  r2.get("/auth/captcha", (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
-    if (!CAPTCHA_ON) return res.json({ ok: true, required: false });
-    if (!capLimiter.take(req.ip)) return res.status(429).json({ ok: false, error: "Too many requests. Please wait a minute." });
-    res.json({ ok: true, required: true, ...makeCaptcha() });
-  });
   const signupLimiter = new RateLimiter(10, 60 * 60 * 1e3);
   r2.get("/storage-info", (_req, res) => {
     const kind = getStore().kind;
@@ -77495,7 +77290,7 @@ function createApiRouter() {
       if (isAdminUsername(username)) return res.status(409).json({ ok: false, error: "This username is already taken." });
       const created = await store.createUser(username, await hashPassword(password), getConfig().billing.enabled ? { trialEndsAt: defaultTrialEnd((/* @__PURE__ */ new Date()).toISOString()) } : void 0);
       if (!created) return res.status(409).json({ ok: false, error: "This username is already taken." });
-      res.json({ ok: true, username, display: username, role: "user", ...startSession(req, res, username, false) });
+      res.json({ ok: true, username, display: username, role: "user", ...startSession(req, username, false) });
     } catch (e2) {
       fail2(res, e2);
     }
@@ -77504,27 +77299,15 @@ function createApiRouter() {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = req.body?.password;
-      const lockedReply = (ms) => res.status(429).json({ ok: false, error: `Too many wrong passwords. This account is locked for ${Math.max(1, Math.ceil(ms / 6e4))} more minute(s) on this network. Please try again later.` });
-      const bad = () => {
-        if (username) { noteAccountFail(username); noteFail(`${req.ip}|${username}`); const ms = lockLeft(`${req.ip}|${username}`); if (ms) return lockedReply(ms); }
-        const body = { ok: false, error: "Wrong username or password." };
-        if (CAPTCHA_ON) { body.code = "captcha"; body.captcha = makeCaptcha(); body.error = "Wrong username or password. Please answer the new security question."; }
-        return res.status(401).json(body);
-      };
-      if (!username || typeof password !== "string" || password.length > MAX_PASSWORD) return res.status(401).json({ ok: false, error: "Wrong username or password." });
+      const bad = () => res.status(401).json({ ok: false, error: "Wrong username or password." });
+      if (!username || typeof password !== "string" || password.length > MAX_PASSWORD) return bad();
       const key = `${req.ip}|${username}`;
       if (!loginLimiter.take(key)) return res.status(429).json({ ok: false, error: "Too many attempts. Wait 15 minutes and try again." });
-      { const ms = lockLeft(key); if (ms) return lockedReply(ms); }
-      if (underAttack(username, req.ip)) return res.status(429).json({ ok: false, error: "Too many wrong passwords for this account. Try again in 15 minutes, or use a network you have signed in from before." });
-      if (CAPTCHA_ON && !checkCaptcha(req.body?.captchaToken, req.body?.captchaAnswer)) {
-        return res.status(401).json({ ok: false, code: "captcha", error: req.body?.captchaToken ? "Wrong answer, or the check expired. Please answer the new security question." : "Please answer the security question to log in.", captcha: makeCaptcha() });
-      }
       if (isAdminUsername(username)) {
         const cfg2 = getConfig();
         if (!await verifyPassword(password, cfg2.admin.passwordHash)) return bad();
         loginLimiter.reset(key);
-        failLog.delete(key); lockUntil.delete(key); rememberNetwork(username, req.ip);
-        return res.json({ ok: true, username, display: cfg2.admin.display, role: "admin", ...startSession(req, res, username, true) });
+        return res.json({ ok: true, username, display: cfg2.admin.display, role: "admin", ...startSession(req, username, true) });
       }
       const store = getStore();
       const user = await store.getUser(username);
@@ -77538,10 +77321,9 @@ function createApiRouter() {
       if (!user || !ok) return bad();
       if (user.status !== "active") return res.status(403).json({ ok: false, error: "This account is disabled. Please contact the admin." });
       loginLimiter.reset(key);
-      failLog.delete(key); lockUntil.delete(key); rememberNetwork(username, req.ip);
       forgetUser(username);
       store.touchLogin(username).catch(() => void 0);
-      res.json({ ok: true, username, display: username, role: user.role, ...startSession(req, res, username, user.role === "admin") });
+      res.json({ ok: true, username, display: username, role: user.role, ...startSession(req, username, user.role === "admin") });
     } catch (e2) {
       fail2(res, e2);
     }
@@ -77549,7 +77331,6 @@ function createApiRouter() {
   r2.post("/auth/logout", requireAuth, (req, res) => {
     const { username, sid } = req;
     removeSession(username, sid);
-    clearAuthCookies(req, res);
     res.json({ ok: true });
   });
   r2.get("/auth/me", requireAuth, (req, res) => {
@@ -77609,9 +77390,7 @@ function createApiRouter() {
       fail2(res, e2);
     }
   });
-  const trxLocks = new Set();
   r2.post("/billing/pay", requireAuth, async (req, res) => {
-    let lock;
     try {
       if (!getConfig().billing.enabled) return res.status(403).json({ ok: false, code: "billing_off", error: "No payment is needed right now. You have full learning access." });
       const { username } = req;
@@ -77625,26 +77404,18 @@ function createApiRouter() {
       const store = getStore();
       const mine = await store.listPayments({ username, status: "pending", limit: 10 });
       if (mine.length >= 3) return res.status(429).json({ ok: false, error: "You already have 3 payments waiting for approval. Please wait for the admin." });
-      if (trxLocks.has(p.trxId)) return res.status(409).json({ ok: false, error: "This transaction ID is already being submitted." });
-      trxLocks.add(lock = p.trxId);
       if (await store.trxExists(p.trxId)) return res.status(409).json({ ok: false, error: "This transaction ID has already been submitted." });
-      let promo = null;
-      if (req.body?.promoCode) {
-        if (!EXT) return res.status(503).json({ ok: false, error: "Promo codes are not available right now." });
-        try { promo = await EXT.reservePromo(username, req.body.promoCode, p.plan.price); } catch (e3) { return res.status(e3.status || 500).json({ ok: false, error: e3.status ? e3.message : "Could not check the promo code." }); }
-      }
-      try {
       const pay = {
         id: import_crypto6.default.randomBytes(6).toString("hex"),
         username,
         planId: p.plan.id,
         planName: p.plan.name,
-        amount: promo ? promo.amount : p.plan.price,
+        amount: p.plan.price,
         days: p.plan.days,
         method: p.method,
         trxId: p.trxId,
         senderNumber: p.senderNumber,
-        note: (promo ? `[PROMO ${promo.code} -${promo.percent}%] ` : "") + String(p.note || "").replace(/\[PROMO/gi, "(promo"),
+        note: p.note,
         status: "pending",
         createdAt: (/* @__PURE__ */ new Date()).toISOString(),
         decidedAt: "",
@@ -77652,16 +77423,12 @@ function createApiRouter() {
         grantedUntil: ""
       };
       await store.addPayment(pay);
-      if (promo) await promo.commit(pay.id);
       const adminName = getConfig().admin.username;
       const n = createNotice("New payment request", `${username} paid ${pay.amount} ${getConfig().billing.currency} (${p.method}, ${p.trxId}) for ${pay.planName}.`, [adminName]);
       pushToAll(n, `https://${req.hostname}`, null).catch(() => void 0);
       res.json({ ok: true, payment: pay });
-      } finally { promo?.release(); }
     } catch (e2) {
       fail2(res, e2);
-    } finally {
-      if (lock) trxLocks.delete(lock);
     }
   });
   r2.get("/notifications", requireAuth, (req, res) => {
@@ -77679,6 +77446,10 @@ function createApiRouter() {
     const sub = req.body?.subscription;
     if (!validSubscription(sub)) return res.status(400).json({ ok: false, error: "Invalid subscription." });
     addSubscription(req.username, { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth }, addedAt: (/* @__PURE__ */ new Date()).toISOString() });
+    res.json({ ok: true });
+  });
+  r2.post("/push/unsubscribe", requireAuth, (req, res) => {
+    if (typeof req.body?.endpoint === "string") removeSubscription(req.username, req.body.endpoint);
     res.json({ ok: true });
   });
   r2.get("/planner/state", requireAuth, requireAccess, async (req, res) => {
@@ -78299,42 +78070,12 @@ var app = (0, import_express4.default)();
 var server = (0, import_http.createServer)(app);
 var PORT_ENV = process.env.PORT;
 var LISTEN_ON = PORT_ENV && Number.isNaN(Number(PORT_ENV)) ? PORT_ENV : Number(PORT_ENV) || 3e3;
-var bigJson = import_express4.default.json({ limit: "10mb" });
-var smallJson = import_express4.default.json({ limit: "32kb" });
-app.use((req, res, next) => {
-  const h = req.headers.authorization || "";
-  (verifyToken(h.startsWith("Bearer ") ? h.slice(7) : parseCookies(req)[COOKIE_TOKEN] || "") ? bigJson : smallJson)(req, res, (err) => err ? res.status(err.status || 400).json({ ok: false, error: "Invalid or too large request." }) : next());
-});
+app.use(import_express4.default.json({ limit: "10mb" }));
 app.set("trust proxy", process.env.TRUST_PROXY ? Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY : "loopback, linklocal, uniquelocal");
-app.disable("x-powered-by");
-// SECURITY PATCH: basic security headers
-app.use((req, res, next) => {
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("X-Frame-Options", "SAMEORIGIN");
-  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  res.setHeader("Permissions-Policy", "microphone=(self), camera=(), geolocation=(), payment=()");
-  // SECURITY PATCH: a real CSP (was missing script-src/default-src, so it did nothing against XSS).
-  // The app loads no third-party scripts or fonts, so everything can be locked to this site's own origin.
-  res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'");
-  if (req.secure) res.setHeader("Strict-Transport-Security", "max-age=15552000");
-  next();
-});
 app.use(createBrandRouter());
 app.use("/api/admin", createAdminRouter());
 app.use("/api", createApiRouter());
-// SECURITY PATCH: /api/chat and /api/ielts-eval are not used by the app -> switched off (ENABLE_LEGACY_AI=1 turns them back on)
-app.use(["/api/chat", "/api/ielts-eval"], (req, res, next) => process.env.ENABLE_LEGACY_AI === "1" ? next() : res.status(404).json({ ok: false, error: "Not found" }));
 app.use(["/api/chat", "/api/tts", "/api/generate-topic", "/api/ielts-eval"], requireAuth, requireAccess);
-// SECURITY PATCH: these AI endpoints had no size cap and no rate limit (a trial user could drain the Gemini quota)
-var legacyAiLimiter = new RateLimiter(Number(process.env.LEGACY_AI_PER_MIN) || 12, 60 * 1e3);
-app.use(["/api/chat", "/api/generate-topic", "/api/ielts-eval"], (req, res, next) => {
-  if (req.method !== "POST") return next();
-  let size = 0;
-  try { size = Buffer.byteLength(JSON.stringify(req.body ?? {})); } catch { size = Infinity; }
-  if (size > 50 * 1024) return res.status(413).json({ ok: false, error: "Request is too large." });
-  if (req.role !== "admin" && !legacyAiLimiter.take(String(req.username))) return res.status(429).json({ ok: false, error: "Too many requests. Please wait a minute and try again." });
-  next();
-});
 var EXT = null;
 try {
   EXT = require("./ext/index.cjs");
@@ -78346,10 +78087,7 @@ try {
     fail: (id, err) => reportKeyFailure(id, err),
     ok: (id) => { clearKeyCooldown(id); const k = getConfig().geminiKeys.find((x2) => x2.id === id); if (k && k.lastError) { k.lastError = ""; k.lastErrorAt = ""; saveConfig(); } }
   };
-  EXT.register({ app, billingConfig: () => getConfig().billing, getAI, requireAuth, requireAccess, Type, Modality, log: console, lookup: (w) => getStore().lookup(w), geminiKeys, store: getStore, notify: (title, body, to, host) => {
-    const n = createNotice(title, body, to);
-    pushToAll(n, host ? `https://${host}` : "mailto:admin@example.com", null).catch(() => void 0);
-  } });
+  EXT.register({ app, getAI, requireAuth, requireAccess, Type, Modality, log: console, lookup: (w) => getStore().lookup(w), geminiKeys });
 } catch (e2) {
   console.error("[ext] could not load the extra features (the rest of the app is unaffected):", e2);
   EXT = null;
@@ -78904,47 +78642,19 @@ STRICT ASSESSMENT & DIAGNOSTIC DIRECTIVES:
     });
   }
 });
-var wss = new import_websocket_server.default({ noServer: true, maxPayload: 1024 * 1024 });
+var wss = new import_websocket_server.default({ noServer: true });
 var liveBySid = /* @__PURE__ */ new Map();
 onEvict((sid) => liveBySid.get(sid)?.forEach((ws) => ws.close(4001, "signed out")));
-var liveAttemptLimiter = new RateLimiter(Number(process.env.LIVE_CONNECT_PER_MIN) || 10, 60 * 1e3);
-var checkWss = new import_websocket_server.default({ noServer: true, maxPayload: 1024 });
+var checkWss = new import_websocket_server.default({ noServer: true });
 checkWss.on("connection", (ws) => {
-  ws.on("error", () => ws.terminate());
   ws.send("ok");
   setTimeout(() => ws.close(), 300);
 });
-function wsTokenFromCookie(request) {
-  // SECURITY PATCH: same-origin WebSocket upgrades carry the browser's cookies automatically, so the
-  // page no longer has to put the session token in the URL (where it could end up in logs/history).
-  const h2 = request.headers.cookie;
-  if (!h2) return null;
-  for (const part of h2.split(";")) {
-    const i2 = part.indexOf("=");
-    if (i2 < 0) continue;
-    if (part.slice(0, i2).trim() === "fl_token") return decodeURIComponent(part.slice(i2 + 1).trim());
-  }
-  return null;
-}
-function sameOrigin(request) {
-  const origin = request.headers.origin;
-  if (!origin) return true;
-  try {
-    const host = new URL(origin).host;
-    return host === request.headers.host || host === request.headers["x-forwarded-host"];
-  } catch {
-    return false;
-  }
-}
 server.on("upgrade", async (request, socket, head) => {
   try {
-    if (!sameOrigin(request)) {
-      socket.destroy();
-      return;
-    }
     const pathname = new URL(request.url || "", `http://${request.headers.host || "localhost"}`).pathname;
     if (pathname === "/ws-check") {
-      const t2 = verifyToken(wsTokenFromCookie(request));
+      const t2 = verifyToken(new URL(request.url || "", "http://localhost").searchParams.get("token"));
       const me = t2 && t2.sid && hasSession(t2.username, t2.sid) ? await resolveUser(t2.username) : null;
       if (!me || me.role !== "admin") {
         socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
@@ -78953,7 +78663,7 @@ server.on("upgrade", async (request, socket, head) => {
       }
       checkWss.handleUpgrade(request, socket, head, (ws) => checkWss.emit("connection", ws, request));
     } else if (pathname === "/live" || pathname.startsWith("/live")) {
-      const token = wsTokenFromCookie(request);
+      const token = new URL(request.url || "", "http://localhost").searchParams.get("token");
       const t2 = verifyToken(token);
       const who = t2 && t2.sid && hasSession(t2.username, t2.sid) ? t2.username : null;
       const me = who ? await resolveUser(who) : null;
@@ -78964,18 +78674,6 @@ server.on("upgrade", async (request, socket, head) => {
       }
       if (!who || !me) {
         socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      // SECURITY PATCH: limit simultaneous Live Voice connections per user
-      const liveNow = sessionsOf(who).reduce((n, s2) => n + [...(liveBySid.get(s2.sid) || [])].filter((w) => w.readyState === 1).length, 0);
-      if (liveNow >= (me.role === "admin" ? 10 : 2)) {
-        socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      if (me.role !== "admin" && !liveAttemptLimiter.take(who)) {
-        socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         socket.destroy();
         return;
       }
@@ -78990,20 +78688,13 @@ server.on("upgrade", async (request, socket, head) => {
   }
 });
 wss.on("connection", async (clientWs, request) => {
-  clientWs.on("error", () => clientWs.terminate());
   console.log("Client connected to Live Voice API WebSocket");
-  const sid = verifyToken(wsTokenFromCookie(request))?.sid;
+  const sid = verifyToken(new URL(request.url || "", "http://localhost").searchParams.get("token"))?.sid;
   if (sid) {
     const set = liveBySid.get(sid) || /* @__PURE__ */ new Set();
     set.add(clientWs);
     liveBySid.set(sid, set);
     clientWs.on("close", () => set.delete(clientWs));
-  }
-  {
-    const maxMs = (Number(process.env.LIVE_MAX_MINUTES) || 20) * 60 * 1e3;
-    const killer = setTimeout(() => { try { clientWs.close(4002, "call time limit reached"); } catch { } }, maxMs);
-    killer.unref?.();
-    clientWs.on("close", () => clearTimeout(killer));
   }
   let liveSession = null;
   try {
