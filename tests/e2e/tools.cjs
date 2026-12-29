@@ -1,0 +1,70 @@
+// Free tools on the index page, task timer, writing timer. Run like the other files in tests/e2e.
+const { boot } = require('../helpers/boot.cjs'), { chromium } = require('playwright')
+const out = process.env.SHOTS || '/tmp/shots_tools'
+;(async () => {
+  require('fs').mkdirSync(out, { recursive: true })
+  const s = await boot(), browser = await chromium.launch(), errs = []
+  let n = 0, bad = 0
+  const ok = (name, c, info = '') => { n++; if (!c) bad++; console.log(c ? 'PASS' : 'FAIL', name, c ? '' : info) }
+  try {
+    await s.api('POST', '/api/auth/register', { body: { username: 'tooluser', password: 'secret123' } })
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' }), p = await ctx.newPage()
+    p.on('pageerror', (e) => errs.push(String(e)))
+    await p.clock.install()
+    const text = (sel) => p.locator(sel).first().innerText()
+    const fits = () => p.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
+    await p.goto(s.base + '/'); await p.waitForSelector('.try')
+    for (const a of ['goes', 'am studying', 'watched', 'since', 'will stay', 'has risen']) await p.locator('.try .opt', { hasText: a }).first().click()
+    ok('level check scores six right answers', /6 of 6 right/.test(await text('.try')))
+    ok('level check says it is not a band', (await text('.try')).includes('not an IELTS band'))
+    await p.getByRole('button', { name: 'Try again' }).click(); ok('level check restarts', (await text('.try')).includes('Question 1 of 6'))
+    await p.getByRole('tab', { name: 'Reading speed' }).click(); await p.getByRole('button', { name: 'Start reading' }).click()
+    for (let i = 0; i < 5; i++) await p.clock.runFor(400)
+    ok('reading highlighter moves', (await p.locator('.pace-text span.now').count()) === 1 && (await text('.pace-text span.now')).trim() !== 'Learning')
+    await p.getByRole('tab', { name: 'Word cards' }).click(); await p.locator('.flip').click()
+    ok('word card shows the Bangla meaning', /[\u0980-\u09FF]/.test(await text('.flip')))
+    await p.getByRole('tab', { name: 'Sentence game' }).click()
+    for (const w of 'I usually study English after dinner'.split(' ')) await p.locator('.build-word', { hasText: new RegExp(`^${w}$`) }).click()
+    ok('sentence game accepts the right order', (await text('.try')).includes('Correct') && (await text('.try')).includes('1 in a row'))
+    await p.getByRole('button', { name: 'Next sentence' }).click(); ok('sentence game moves on', (await p.locator('.build-word').count()) === 7)
+    const orb = p.getByRole('group', { name: 'Skill examples' })
+    await orb.getByRole('button', { name: 'Writing' }).click(); ok('orbit shows the picked skill', (await text('.studio-body')).includes('You write'))
+    await p.clock.runFor(10000); ok('orbit stays where the visitor put it', (await text('.studio-body')).includes('You write'))
+    const min = () => text('[data-testid=daymin]')
+    const before = parseInt(await min()); await p.getByRole('button', { name: 'More time' }).click()
+    ok('daily time changes the day plan', parseInt(await min()) > before)
+    ok('index has no sideways scroll', await fits())
+    await p.locator('#try').screenshot({ path: `${out}/try.png` })
+
+    const d = await browser.newPage({ viewport: { width: 1280, height: 800 } }); d.on('pageerror', (e) => errs.push(String(e)))
+    await d.goto(s.base + '/'); await d.waitForSelector('#pricing')
+    await d.getByRole('button', { name: 'Next part' }).click(); await d.waitForTimeout(1200)
+    ok('next button moves to the next part', /02 \/ 07/.test(await d.locator('.slide-nav b').innerText()))
+    await d.getByRole('navigation', { name: 'Page parts' }).getByRole('button', { name: 'Roadmap' }).click(); await d.waitForTimeout(1500)
+    ok('a dot jumps to its part', /04 \/ 07/.test(await d.locator('.slide-nav b').innerText()))
+    ok('section heading shows after jumping to it', await d.locator('#roadmap h2').evaluate((e) => getComputedStyle(e).opacity === '1'))
+    await d.screenshot({ path: `${out}/desk-road.png` }); await d.evaluate(() => scrollTo(0, 0)); await d.waitForTimeout(1500); await d.screenshot({ path: `${out}/desk-hero.png` }); await d.close()
+
+    await p.goto(s.base + '/login'); await p.fill('#u', 'tooluser'); await p.fill('#p', 'secret123'); await p.click('form button[type=submit]'); await p.waitForSelector('.block-card')
+    await p.getByRole('button', { name: /minute timer for/ }).first().click()
+    ok('task timer starts', (await p.locator('.ttimer [role=timer]').count()) === 1)
+    ok('starting a timer does not tick the task', (await p.locator('.block-card.done').count()) === 0)
+    await p.reload(); await p.waitForSelector('.block-card'); ok('task timer survives a reload', (await p.locator('.ttimer [role=timer]').count()) === 1)
+    await p.clock.fastForward('59:00'); await p.waitForTimeout(300)
+    if (await p.getByRole('button', { name: 'Mark done' }).count()) await p.getByRole('button', { name: 'Mark done' }).click()
+    else { await p.reload(); await p.waitForSelector('.block-card'); await p.getByRole('button', { name: 'Mark done' }).click() }
+    ok('finished timer can tick the task', (await p.locator('.block-card.done').count()) === 1)
+    await p.screenshot({ path: `${out}/home.png` })
+
+    await p.goto(s.base + '/speaking'); await p.waitForSelector('.call-card')
+    ok('no cue card practice on Speaking', (await p.locator('.cue').count()) === 0)
+
+    await p.goto(s.base + '/writing'); await p.getByRole('button', { name: 'Generate topic' }).click(); await p.getByRole('button', { name: 'Start writing' }).click()
+    await p.getByRole('button', { name: 'Start 40 min timer' }).click(); await p.clock.runFor(2000)
+    ok('writing timer counts down', /39:5\d/.test(await text('.wclock')))
+    ok('no sideways scroll while writing', await fits())
+  } catch (e) { ok('run completed', false, String(e).slice(0, 700)) }
+  ok('no runtime errors', !errs.length, errs.join(' | ').slice(0, 500))
+  console.log(`\n${n - bad}/${n} passed`)
+  await browser.close(); await s.stop(); process.exit(bad ? 1 : 0)
+})()
